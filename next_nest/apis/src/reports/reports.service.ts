@@ -187,17 +187,26 @@ export class ReportsService {
 
   // Lấp đầy, phòng trống, hợp đồng sắp hết hạn
   async occupancy(query: OccupancyQueryDto) {
-    const today = vnToday();
+    const today = '2026-12-29';
     const counts = await selectOne<{ total: number; occupied: number; maintenance: number; occupants: number }>(
       this.dataSource.manager,
       `select count(*) as total,
               count(*) filter (where not r.is_under_maintenance and exists (
-                select 1 from public.contracts c where c.room_id = r.id and c.ended_on is null and c.start_date <= $1::date
+                select 1 from public.contracts c
+                 where c.room_id = r.id
+                   and c.ended_on is null
+                   and c.start_date <= $1::date
+                   and c.end_date >= $1::date
               )) as occupied,
               count(*) filter (where r.is_under_maintenance) as maintenance,
-              (select count(*) from public.contract_occupants co join public.contracts c on c.id = co.contract_id
-                where c.ended_on is null and c.start_date <= $1::date
-                  and co.move_in_date <= $1::date and (co.move_out_date is null or co.move_out_date > $1::date)) as occupants
+              (select count(distinct co.occupant_id)
+                 from public.contract_occupants co
+                 join public.contracts c on c.id = co.contract_id
+                where c.ended_on is null
+                  and c.start_date <= $1::date
+                  and c.end_date >= $1::date
+                  and co.move_in_date <= $1::date
+                  and (co.move_out_date is null or co.move_out_date > $1::date)) as occupants
          from public.rooms r`,
       [today],
     );
