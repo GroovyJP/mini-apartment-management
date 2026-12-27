@@ -32,7 +32,11 @@ export class AdjustmentsService {
   // Chưa duyệt thì không ảnh hưởng số còn nợ
   async create(invoiceId: string, dto: CreateAdjustmentDto, ctx: RequestContext) {
     return this.dataSource.transaction(async (manager) => {
-      const invoice = await selectOne<{ code: string }>(manager, `select code from public.invoices where id = $1`, [invoiceId]);
+      const invoice = await selectOne<{ code: string }>(
+        manager,
+        `select code from public.invoices where id = $1`,
+        [invoiceId],
+      );
       if (!invoice) throw new AppException('RESOURCE_NOT_FOUND');
 
       // Trigger chặn phiếu làm số phải trả nhỏ hơn 0 (ADJUSTMENT_EXCEEDS_TOTAL); nhỏ hơn số đã trả thì hóa đơn thành OVERPAID
@@ -87,8 +91,9 @@ export class AdjustmentsService {
   // Người lập rút lại phiếu còn chờ duyệt
   withdraw(id: string, ctx: RequestContext) {
     return this.dataSource.transaction(async (manager) => {
-      if (!(await lockRow(manager, 'invoice_adjustments', id))) throw new AppException('RESOURCE_NOT_FOUND');
       const adjustment = await this.findOne(manager, id);
+      if (!(await lockRow(manager, 'invoices', adjustment.invoiceId))) throw new AppException('RESOURCE_NOT_FOUND');
+      if (!(await lockRow(manager, 'invoice_adjustments', id))) throw new AppException('RESOURCE_NOT_FOUND');
       assertWithdrawable(adjustment, ctx.user.id);
 
       await saveWithdrawal(manager, 'invoice_adjustments', id, ctx.user.id);
@@ -106,22 +111,27 @@ export class AdjustmentsService {
 
   private decide(id: string, status: DecisionStatus, note: string | null, ctx: RequestContext) {
     return this.dataSource.transaction(async (manager) => {
-      if (!(await lockRow(manager, 'invoice_adjustments', id))) throw new AppException('RESOURCE_NOT_FOUND');
       const adjustment = await this.findOne(manager, id);
-      assertDecidable(adjustment, status, ctx.user.id);
+
+      // Khóa hóa đơn cha trước khi khóa/cập nhật phiếu con để đồng bộ thứ tự khóa với PaymentsService / RefundsService
+      if (!(await lockRow(manager, 'invoices', adjustment.invoiceId))) throw new AppException('RESOURCE_NOT_FOUND');
+      if (!(await lockRow(manager, 'invoice_adjustments', id))) throw new AppException('RESOURCE_NOT_FOUND');
+
+      const lockedAdjustment = await this.findOne(manager, id);
+      assertDecidable(lockedAdjustment, status, ctx.user.id);
 
       await saveDecision(manager, 'invoice_adjustments', id, status, ctx.user.id, note);
       await this.auditLogsService.log(manager, ctx, {
         action: status === 'APPROVED' ? 'ADJUSTMENT_APPROVED' : 'ADJUSTMENT_REJECTED',
         entityType: 'INVOICE_ADJUSTMENT',
         entityId: id,
-        summary: `${status === 'APPROVED' ? 'Duyệt' : 'Từ chối'} phiếu điều chỉnh ${formatMoney(adjustment.amount)} của ${adjustment.invoiceCode}`,
+        summary: `${status === 'APPROVED' ? 'Duyệt' : 'Từ chối'} phiếu điều chỉnh ${formatMoney(lockedAdjustment.amount)} của ${lockedAdjustment.invoiceCode}`,
         before: { status: 'PENDING' },
         after: { status, note },
       });
       await notifyDecision(this.notificationsService, manager, ctx, {
-        requesterId: adjustment.requestedBy.id,
-        subject: `Phiếu điều chỉnh ${formatMoney(adjustment.amount)} của ${adjustment.invoiceCode}`,
+        requesterId: lockedAdjustment.requestedBy.id,
+        subject: `Phiếu điều chỉnh ${formatMoney(lockedAdjustment.amount)} của ${lockedAdjustment.invoiceCode}`,
         approved: status === 'APPROVED',
         note,
         relatedType: 'ADJUSTMENT',
